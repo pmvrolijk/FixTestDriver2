@@ -513,6 +513,7 @@ export const TestRunner: React.FC = () => {
 
     const [latencyResult, setLatencyResult] = useState<TestResult | null>(null);
     const [cmdModal, setCmdModal] = useState<CmdModalState | null>(null);
+    const [confirmDeleteLine, setConfirmDeleteLine] = useState<number | null>(null);
     const [addStepMenuOpen, setAddStepMenuOpen] = useState(false);
     const [availableSessions, setAvailableSessions] = useState<string[]>([]);
 
@@ -651,7 +652,16 @@ export const TestRunner: React.FC = () => {
 
     const deleteLine = (index: number) => {
         saveTestcase(testLines.filter((_, i) => i !== index).join('\n'));
+        setConfirmDeleteLine(null);
     };
+
+    // Escape cancels the delete-line dialog (Enter confirms via the autofocused button)
+    useEffect(() => {
+        if (confirmDeleteLine === null) return;
+        const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setConfirmDeleteLine(null); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [confirmDeleteLine]);
 
     const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }));
 
@@ -878,7 +888,7 @@ export const TestRunner: React.FC = () => {
                                                         depth={depths[index] ?? 0}
                                                         onEditFix={openFixModal}
                                                         onEditCmd={openCmdEdit}
-                                                        onDelete={deleteLine}
+                                                        onDelete={setConfirmDeleteLine}
                                                     />
                                                 ))}
                                             </SortableContext>
@@ -1073,6 +1083,38 @@ export const TestRunner: React.FC = () => {
                 result={latencyResult}
                 onClose={() => setLatencyResult(null)}
             />
+
+            {/* Delete Line Confirmation Modal */}
+            {confirmDeleteLine !== null && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in" onClick={() => setConfirmDeleteLine(null)}>
+                    <div className="bg-surface-900 border border-white/10 rounded-2xl w-full max-w-lg p-6 shadow-2xl overflow-hidden animate-scale-up space-y-5" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-start gap-4">
+                            <div className="w-10 h-10 rounded-xl bg-rose-500/10 flex items-center justify-center shrink-0">
+                                <Trash2 className="text-rose-500" size={20} />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                                <h3 className="text-base font-bold text-white">Delete line {confirmDeleteLine + 1}?</h3>
+                                <p className="text-[11px] font-mono text-rose-300 bg-rose-500/10 p-2.5 rounded-xl border border-rose-500/20 mt-2 break-all max-h-40 overflow-y-auto">
+                                    {testLines[confirmDeleteLine]?.trim() ? testLines[confirmDeleteLine] : '(blank line)'}
+                                </p>
+                                <p className="text-[11px] text-surface-500 mt-2">
+                                    The line is removed and the test case is saved immediately.
+                                </p>
+                            </div>
+                        </div>
+                        <div className="flex justify-end gap-3 pt-2">
+                            <button onClick={() => setConfirmDeleteLine(null)}
+                                className="btn-secondary px-5 py-2.5 text-sm rounded-xl">
+                                Cancel
+                            </button>
+                            <button onClick={() => deleteLine(confirmDeleteLine)} autoFocus
+                                className="px-5 py-2.5 bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold rounded-xl shadow-lg transition-all duration-150">
+                                Delete Line
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
 
             {/* Command Editor Modal */}
             {cmdModal && (

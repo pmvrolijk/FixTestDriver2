@@ -146,10 +146,14 @@ public class MessageTransformationService {
         message = substituteRange(message);
         message = substituteRnd(message);
 
-        // 6. Build QuickFIX/J Message field by field
-        Map<String, String> fields = parse(message);
-        String beginString = fields.getOrDefault("8", "FIX.4.2");
-        String msgType = fields.get("35");
+        // 6. Build QuickFIX/J Message. Fields are kept in script order (duplicates included) so that
+        //    repeating groups (e.g. NoPartyIDs/Parties) and nested sub-groups can be rebuilt from the
+        //    data dictionary instead of being flattened into a tag-sorted map.
+        List<RawField> fields = parseOrdered(message);
+        String beginString = fields.stream().filter(f -> f.tag() == 8).map(RawField::value)
+                .findFirst().orElse("FIX.4.2");
+        String msgType = fields.stream().filter(f -> f.tag() == 35).map(RawField::value)
+                .findFirst().orElse(null);
         if (msgType == null) throw new IllegalArgumentException("Missing MsgType (35)");
 
         DataDictionary dd = dataDictionaries.get(beginString);
@@ -161,21 +165,92 @@ public class MessageTransformationService {
         msg.getHeader().setString(8, beginString);
         msg.getHeader().setString(35, msgType);
 
-        for (Map.Entry<String, String> entry : fields.entrySet()) {
-            int tag = Integer.parseInt(entry.getKey());
-            String value = entry.getValue();
-            if (tag == 8 || tag == 9 || tag == 10 || tag == 35) continue; // Handled specially or automatic
+        int i = 0;
+        while (i < fields.size()) {
+            RawField field = fields.get(i);
+            int tag = field.tag();
+            if (tag == 8 || tag == 9 || tag == 10 || tag == 35) { i++; continue; } // Handled specially or automatic
 
             if (dd.isHeaderField(tag)) {
-                msg.getHeader().setString(tag, value);
+                if (dd.isGroup(DataDictionary.HEADER_ID, tag)) {
+                    i = buildGroups(msg.getHeader(), fields, i, dd.getGroup(DataDictionary.HEADER_ID, tag), DataDictionary.HEADER_ID);
+                } else {
+                    msg.getHeader().setString(tag, field.value());
+                    i++;
+                }
             } else if (dd.isTrailerField(tag)) {
-                msg.getTrailer().setString(tag, value);
+                msg.getTrailer().setString(tag, field.value());
+                i++;
+            } else if (dd.isGroup(msgType, tag)) {
+                i = buildGroups(msg, fields, i, dd.getGroup(msgType, tag), msgType);
             } else {
-                msg.setString(tag, value);
+                msg.setString(tag, field.value());
+                i++;
             }
         }
 
         return msg;
+    }
+
+    /** A single tag=value pair in script order. */
+    public record RawField(int tag, String value) {}
+
+    /**
+     * Builds the repeating group whose NoXXX count field sits at {@code fields[countIndex]}, adding each
+     * instance to {@code parent}. A new instance starts at every occurrence of the group's delimiter
+     * field; an instance ends at the next delimiter or at the first tag that is not part of the group
+     * definition. Nested groups are built recursively. Returns the index of the first unconsumed field.
+     */
+    private int buildGroups(FieldMap parent, List<RawField> fields, int countIndex,
+                            DataDictionary.GroupInfo groupInfo, String msgType) {
+        RawField countField = fields.get(countIndex);
+        int countTag = countField.tag();
+        int delimiter = groupInfo.getDelimiterField();
+        DataDictionary groupDd = groupInfo.getDataDictionary();
+        int i = countIndex + 1;
+        int added = 0;
+
+        while (i < fields.size() && fields.get(i).tag() == delimiter) {
+            Group group = new Group(countTag, delimiter, groupDd.getOrderedFields());
+            group.setString(delimiter, fields.get(i).value());
+            i++;
+            while (i < fields.size()) {
+                int tag = fields.get(i).tag();
+                if (tag == delimiter) break; // next instance of this group
+                if (groupDd.isGroup(msgType, tag)) {
+                    i = buildGroups(group, fields, i, groupDd.getGroup(msgType, tag), msgType);
+                } else if (groupDd.isField(tag)) {
+                    group.setString(tag, fields.get(i).value());
+                    i++;
+                } else {
+                    break; // not part of this group: back to the parent
+                }
+            }
+            parent.addGroup(group);
+            added++;
+        }
+
+        // Keep the count exactly as scripted (addGroup sets it to the actual number of instances),
+        // so negative tests can still send a deliberately wrong NoXXX value.
+        parent.setString(countTag, countField.value());
+        if (added == 0) {
+            log.warn("Repeating group {} declared with count {} but no instances start with delimiter tag {}",
+                    countTag, countField.value(), delimiter);
+        }
+        return i;
+    }
+
+    /**
+     * Parses a pipe-separated FIX string into an ordered list of fields, preserving duplicates
+     * (needed for repeating groups).
+     */
+    public List<RawField> parseOrdered(String message) {
+        List<RawField> fields = new ArrayList<>();
+        Matcher matcher = FIELD_PATTERN.matcher(message);
+        while (matcher.find()) {
+            fields.add(new RawField(Integer.parseInt(matcher.group(1)), matcher.group(2)));
+        }
+        return fields;
     }
 
     private String substituteDates(String message) {
@@ -246,12 +321,16 @@ public class MessageTransformationService {
      */
     public Map<String, String> captureVariables(Message actualMsg, String expectedStr) {
         Map<String, String> captured = new LinkedHashMap<>();
-        Map<String, String> actualFields = parse(actualMsg.toString().replace('\001', '|'));
-        Map<String, String> expectedFields = parse(expectedStr);
-        expectedFields.forEach((tag, expectedVal) -> {
+        String actualStr = actualMsg.toString().replace('\001', '|');
+        List<RawField> actualRaw = parseOrdered(actualStr);
+        DataDictionary dd = dictionaryFor(actualRaw);
+        String msgType = valueOf(actualRaw, 35);
+        Map<String, String> actualFields = flatten(actualRaw, dd, msgType);
+        Map<String, String> expectedFields = flatten(parseOrdered(expectedStr), dd, msgType);
+        expectedFields.forEach((path, expectedVal) -> {
             Matcher m = CAPTURE_PATTERN.matcher(expectedVal);
             if (m.find()) {
-                String actual = actualFields.get(tag);
+                String actual = actualFields.get(path);
                 if (actual != null) {
                     captured.put(m.group(2), actual);
                 }
@@ -368,8 +447,12 @@ public class MessageTransformationService {
     /** Outcome of comparing a single tag between the expected and actual messages. */
     public enum DiffStatus { MATCH, MISMATCH, MISSING, UNEXPECTED, IGNORED }
 
-    /** Per-tag comparison result. Either side may be {@code null} when the tag is present on only one message. */
-    public record FieldDiff(String tag, String expected, String actual, DiffStatus status) {}
+    /**
+     * Per-field comparison result. {@code tag} is the plain FIX tag; {@code path} locates the field inside
+     * repeating groups (e.g. {@code 453[2].448}, or {@code 448#2} for a repeated tag outside a known group).
+     * Either side may be {@code null} when the field is present on only one message.
+     */
+    public record FieldDiff(String tag, String path, String expected, String actual, DiffStatus status) {}
 
     /** Full comparison result: whether it passed plus the formatted two-line inline diff. */
     public record MessageDiff(boolean matches, List<FieldDiff> fields, String formatted) {}
@@ -395,20 +478,22 @@ public class MessageTransformationService {
      */
     public MessageDiff diff(Message actualMsg, String expectedStr, Set<String> skipTags, boolean ignoreUnexpected) {
         String actualStr = actualMsg.toString().replace('\001', '|');
-        Map<String, String> actualFields = parse(actualStr);
-        Map<String, String> expectedFields = parse(expectedStr);
-
-        // Union of tags: expected order first, then any actual-only tags in their message order.
-        LinkedHashSet<String> tags = new LinkedHashSet<>(expectedFields.keySet());
-        tags.addAll(actualFields.keySet());
+        List<RawField> actualRaw = parseOrdered(actualStr);
+        // Group structure comes from the received message's version and type; the expected line may
+        // use regex placeholders for those.
+        DataDictionary dd = dictionaryFor(actualRaw);
+        String msgType = valueOf(actualRaw, 35);
+        Map<String, String> actualFields = flatten(actualRaw, dd, msgType);
+        Map<String, String> expectedFields = flatten(parseOrdered(expectedStr), dd, msgType);
 
         List<FieldDiff> fields = new ArrayList<>();
         boolean matches = true;
-        for (String tag : tags) {
-            boolean hasExpected = expectedFields.containsKey(tag);
-            boolean hasActual = actualFields.containsKey(tag);
-            String expectedValue = expectedFields.get(tag);
-            String actualValue = actualFields.get(tag);
+        for (String path : mergeOrder(expectedFields.keySet(), actualFields.keySet())) {
+            String tag = leafTag(path);
+            boolean hasExpected = expectedFields.containsKey(path);
+            boolean hasActual = actualFields.containsKey(path);
+            String expectedValue = expectedFields.get(path);
+            String actualValue = actualFields.get(path);
 
             DiffStatus status;
             if (skipTags.contains(tag)) {
@@ -426,12 +511,123 @@ public class MessageTransformationService {
                     || (status == DiffStatus.UNEXPECTED && !ignoreUnexpected);
             if (fails) matches = false;
 
-            fields.add(new FieldDiff(tag, expectedValue, actualValue, status));
+            fields.add(new FieldDiff(tag, path, expectedValue, actualValue, status));
         }
 
         String beginString = actualFields.getOrDefault("8", "FIX.4.2");
-        String formatted = formatDiff(fields, matches, actualFields.get("35"), beginString);
+        String formatted = formatDiff(fields, matches, msgType, beginString);
         return new MessageDiff(matches, fields, formatted);
+    }
+
+    // ─── Group-aware flattening (used by expect comparison and variable capture) ───────────────
+
+    private DataDictionary dictionaryFor(List<RawField> fields) {
+        String beginString = valueOf(fields, 8);
+        return beginString != null ? dataDictionaries.get(beginString) : null;
+    }
+
+    private static String valueOf(List<RawField> fields, int tag) {
+        for (RawField f : fields) if (f.tag() == tag) return f.value();
+        return null;
+    }
+
+    /**
+     * Flattens an ordered field list into path-keyed values, so that repeating-group entries keep their
+     * identity: {@code 453} (count), {@code 453[1].448}, {@code 453[1].802[2].523}. Entries are numbered
+     * positionally, so the n-th expected entry is compared with the n-th received entry. Repeated tags
+     * that are not part of a known group get an occurrence suffix ({@code 448#2}) instead of overwriting.
+     */
+    Map<String, String> flatten(List<RawField> fields, DataDictionary dd, String msgType) {
+        Map<String, String> out = new LinkedHashMap<>();
+        int i = 0;
+        while (i < fields.size()) {
+            int tag = fields.get(i).tag();
+            DataDictionary.GroupInfo group = null;
+            if (dd != null && msgType != null) {
+                if (dd.isHeaderField(tag) && dd.isGroup(DataDictionary.HEADER_ID, tag)) {
+                    group = dd.getGroup(DataDictionary.HEADER_ID, tag);
+                } else if (dd.isGroup(msgType, tag)) {
+                    group = dd.getGroup(msgType, tag);
+                }
+            }
+            if (group != null) {
+                String groupMsgType = dd.isHeaderField(tag) ? DataDictionary.HEADER_ID : msgType;
+                i = flattenGroup(fields, i, group, groupMsgType, "", out);
+            } else {
+                putUnique(out, String.valueOf(tag), fields.get(i).value());
+                i++;
+            }
+        }
+        return out;
+    }
+
+    private int flattenGroup(List<RawField> fields, int countIndex, DataDictionary.GroupInfo groupInfo,
+                             String msgType, String prefix, Map<String, String> out) {
+        int countTag = fields.get(countIndex).tag();
+        putUnique(out, prefix + countTag, fields.get(countIndex).value());
+        int delimiter = groupInfo.getDelimiterField();
+        DataDictionary groupDd = groupInfo.getDataDictionary();
+        int i = countIndex + 1;
+        int entry = 0;
+        while (i < fields.size() && fields.get(i).tag() == delimiter) {
+            String entryPrefix = prefix + countTag + "[" + (++entry) + "].";
+            putUnique(out, entryPrefix + delimiter, fields.get(i).value());
+            i++;
+            while (i < fields.size()) {
+                int tag = fields.get(i).tag();
+                if (tag == delimiter) break;
+                if (groupDd.isGroup(msgType, tag)) {
+                    i = flattenGroup(fields, i, groupDd.getGroup(msgType, tag), msgType, entryPrefix, out);
+                } else if (groupDd.isField(tag)) {
+                    putUnique(out, entryPrefix + tag, fields.get(i).value());
+                    i++;
+                } else {
+                    break;
+                }
+            }
+        }
+        return i;
+    }
+
+    private static void putUnique(Map<String, String> out, String key, String value) {
+        if (!out.containsKey(key)) {
+            out.put(key, value);
+            return;
+        }
+        int n = 2;
+        while (out.containsKey(key + "#" + n)) n++;
+        out.put(key + "#" + n, value);
+    }
+
+    /** The plain FIX tag of a flattened path ({@code 453[1].802[2].523#2} → {@code 523}). */
+    static String leafTag(String path) {
+        String leaf = path.substring(path.lastIndexOf('.') + 1);
+        int hash = leaf.indexOf('#');
+        return hash >= 0 ? leaf.substring(0, hash) : leaf;
+    }
+
+    /**
+     * Merges two key orders into one that respects both: expected order is kept, and each received-only
+     * key is placed where it sits in the received message (so an extra group field shows up inside its
+     * group in the diff, not at the end of the line).
+     */
+    private static List<String> mergeOrder(Collection<String> expected, Collection<String> actual) {
+        List<String> actualList = new ArrayList<>(actual);
+        Set<String> expectedSet = new HashSet<>(expected);
+        LinkedHashSet<String> merged = new LinkedHashSet<>();
+        int a = 0;
+        for (String key : expected) {
+            int pos = actualList.indexOf(key);
+            if (pos >= 0) {
+                for (; a < pos; a++) {
+                    if (!expectedSet.contains(actualList.get(a))) merged.add(actualList.get(a));
+                }
+                a = Math.max(a, pos + 1);
+            }
+            merged.add(key);
+        }
+        for (; a < actualList.size(); a++) merged.add(actualList.get(a));
+        return new ArrayList<>(merged);
     }
 
     /** Renders the field diffs as a header line plus two aligned Expected/Received lines with highlight sentinels. */

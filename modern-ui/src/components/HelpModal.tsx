@@ -154,6 +154,30 @@ export const HelpModal: React.FC<HelpModalProps> = ({ isOpen, onClose }) => {
                         </table>
                     </section>
 
+                    {/* Repeating groups */}
+                    <section>
+                        <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-3">Repeating Groups</h3>
+                        <div className="text-xs text-slate-300 leading-relaxed space-y-2">
+                            <p>
+                                Write a group as it appears on the wire: the count tag (e.g. <span className="font-mono text-amber-300">453=NoPartyIDs</span>),
+                                then each entry starting with the group's first (delimiter) tag. Nested groups such as
+                                PtysSubGrp (<span className="font-mono text-amber-300">802</span>) go inside their parent entry. The group layout is taken
+                                from the FIX dictionary for the message's version and MsgType; a tag not defined in the group ends it.
+                            </p>
+                            <pre className="font-mono text-slate-400 whitespace-pre-wrap break-all bg-white/[0.02] p-2 rounded">I8=FIX.4.4|35=D|…|453=2|448=TRADER1|447=D|452=11|802=1|523=LDN|803=25|448=FIRM1|447=D|452=1|55=AAPL|</pre>
+                            <p>
+                                <span className="font-mono text-blue-300 mr-1">I</span> lines: entries are sent in script order and the count is sent
+                                exactly as written, so a deliberately wrong count can be used for negative tests.
+                            </p>
+                            <p>
+                                <span className="font-mono text-blue-300 mr-1">E</span> lines: entries are compared by position (1st expected entry
+                                against 1st received entry, and so on); regex and <span className="font-mono text-amber-300">-&gt;VAR</span> capture work per entry.
+                                Extra received entries are ignored, but the count tag is compared literally. Use
+                                <span className="font-mono text-amber-300 mx-1">453=&lt;\d+&gt;</span> when the number of entries may vary.
+                            </p>
+                        </div>
+                    </section>
+
                 </div>
 
                 {/* Footer */}
